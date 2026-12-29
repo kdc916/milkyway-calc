@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>은하수 관측 확률 계산기 Pro Max</title>
+  <title>은하수 관측 계산기 2.0</title>
 
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
   <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
@@ -34,8 +34,14 @@
         <ellipse cx="20" cy="20" rx="22" ry="6" transform="rotate(-36 20 20)" stroke="#65e1cf" stroke-width="1.6"/>
         <path d="M20 10L22 18L30 20L22 22L20 30L18 22L10 20L18 18Z" fill="#fff"/>
       </svg>
-      <div><small>MILKY WAY &nbsp; / &nbsp; PLANNER</small><h1>은하수 관측 계산기</h1></div>
+      <div><small>MILKY WAY &nbsp; / &nbsp; PLANNER 2.0</small><h1>은하수 관측 계산기</h1></div>
     </header>
+    <fieldset class="target-picker">
+      <legend>관측 대상</legend>
+      <label><input type="radio" name="target" value="core" checked><span>여름 · 은하 중심</span></label>
+      <label><input type="radio" name="target" value="winter" id="winter"><span>겨울 · 은하 반중심</span></label>
+    </fieldset>
+    <div class="notice-text target-note" id="target-note">궁수자리 쪽 밝은 중심부를 기준으로 계산합니다.</div>
     <section class="ui-section plan">
       <div class="row-between"><label for="obs-date" class="ui-title">관측 시작일</label><span id="zone-name">Asia/Seoul</span></div>
       <div class="date-controls">
@@ -48,7 +54,7 @@
       <input type="range" id="obs-time" min="0" max="95" value="40">
       <div class="scale"><span>정오</span><span>18시</span><span>자정</span><span>06시</span><span>정오</span></div>
       <div class="row-between">
-        <label for="min-alt">코어 최소 고도</label>
+        <label for="min-alt">최소 고도</label>
         <select id="min-alt">
           <option value="5">5° · 트인 지평선</option>
           <option value="10" selected>10° · 기본</option>
@@ -57,6 +63,8 @@
           <option value="25">25° 이상</option>
         </select>
       </div>
+      <label class="geo-option"><input type="checkbox" id="geo" checked>능선과 방향별 야간 조명 반영</label>
+      <div class="notice-text" id="geo-status"></div>
       <div id="mode-badge" class="mode-badge" role="status"></div>
     </section>
     <div class="ui-section">
@@ -64,6 +72,24 @@
       <select id="beginner-spot-select" class="beginner-spot-select" aria-label="추천 관측지 선택"></select>
       <div class="notice-text">지도에서 원하는 지점이나 별표를 눌러도 됩니다.</div>
     </div>
+    <div class="ui-section">
+      <div class="row-between"><div class="ui-title">다음 관측 후보</div><span class="tiny">선택일 이후 366일</span></div>
+      <div id="next-good">장소를 선택해 주세요.</div>
+      <button id="open-year" disabled>연간 관측 달력 열기</button>
+      <div class="notice-text">달력과 다음 후보는 구름 예보를 제외합니다. 날짜를 선택하면 예보까지 다시 계산합니다.</div>
+    </div>
+    <section class="ui-section sat-controls">
+      <label><input type="checkbox" id="satellite-toggle">위성 구름 지도 · 히마와리</label>
+      <div class="sat-options">
+        <div class="flex-row">
+          <select id="sat-lag" aria-label="위성 영상 시점"><option value="0">최근 영상</option><option value="30">약 30분 전</option><option value="60">약 1시간 전</option></select>
+          <button id="sat-refresh">새로고침</button>
+        </div>
+        <label>투명도<input type="range" id="sat-opacity" min="0.1" max="1" step="0.05" value="0.65"></label>
+        <div id="sat-status" role="status"></div>
+        <div class="notice-text">선택 날짜와 무관한 최근 적외 영상입니다. 밝을수록 온도가 낮으며 낮은 구름은 잘 구별되지 않습니다. 10분마다 갱신합니다.</div>
+      </div>
+    </section>
     <div class="ui-section">
       <div class="ui-title">장소 검색</div>
       <div class="flex-row">
@@ -85,7 +111,7 @@
     <section class="ui-section">
       <div class="row-between"><div class="ui-title">좋은 밤 찾기</div><span class="tiny">선택일부터 30일</span></div>
       <div id="best-date-box">장소를 선택해 주세요.</div>
-      <div class="notice-text">선택한 장소의 천문 조건과 도시 광해 추정으로 비교합니다. 날짜를 누르면 예보를 확인합니다.</div>
+      <div class="notice-text">선택한 장소의 천문 조건과 지형·광해 추정으로 비교합니다. 날짜를 누르면 예보를 확인합니다.</div>
       <button id="btn-simulate" class="btn-simulate">국내 관측지 비교</button>
       <div id="progress-container"><div id="progress-bar"></div></div>
       <div id="simulate-msg" class="notice-text" role="status"></div>
@@ -95,13 +121,16 @@
       </button>
       <div id="help-body" class="help-body">
         점수는 관측 여건을 비교하는 지수입니다. 실제 관측 성공 확률과 다릅니다.
-        태양이 지평선 아래 18°까지 내려가고 코어가 설정 고도 이상일 때만 점수를 매깁니다.
+        태양이 지평선 아래 18°까지 내려가고 대상이 설정 고도 이상이고 확인된 능선을 넘을 때만 점수를 매깁니다.
         <hr class="help-hr">
         75점 이상 추천 · 50~74점 관측 가능 · 50점 미만 비추천.
         15분 간격으로 최고점의 85% 이상이면서 50점 이상인 연속 구간을 표시합니다.
         시간별 구름 예보는 중간 시각을 선형 보간합니다. 예보가 없으면 구름을 제외한 참고 점수입니다.
         <hr class="help-hr">
-        광해는 국내 주요 도시 17곳의 방향과 거리에 따른 추정입니다. 지도 색상은 직접 점수에 반영되지 않습니다.
+        예보 신뢰도는 운량 예측 차이와 남은 시간으로 정합니다. 24시간 내 두 모델 차이가 10%p 이하면 높음, 30%p 이상 또는 72시간 초과면 낮음입니다. 실제 적중률은 아닙니다.
+        <hr class="help-hr">
+        지형은 Mapzen 표고 자료로 20km 이내 능선을 추정합니다. 나무와 건물은 제외됩니다.
+        야간 조명은 NASA VIIRS 2016 영상에서 방위별 50km까지 상대 밝기를 비교하며, 수신 실패 시 국내 17개 도시 추정을 사용합니다. 지도 오버레이는 참고용입니다.
         주변 조명과 산 능선, 출입 가능 여부는 별도로 확인하세요.
       </div>
     </section>
@@ -136,11 +165,24 @@
   </div>
 
   <div id="map"></div>
+  <button id="sat-badge" title="위성 지도 끄기" hidden></button>
+  <dialog id="annual" aria-labelledby="calendar-title">
+    <header>
+      <div class="row-between"><h2 id="calendar-title">연간 관측 달력</h2><button id="close-year" aria-label="닫기">닫기</button></div>
+      <div id="year-site"></div>
+      <div class="year-controls"><button id="year-prev" aria-label="이전 연도">‹</button><b id="year-name"></b><button id="year-next" aria-label="다음 연도">›</button><span id="year-progress"></span></div>
+      <div class="year-key"><span>75점 이상</span><span>50점 이상</span><span>후보 없음</span> · 구름 제외</div>
+    </header>
+    <div id="months"></div>
+  </dialog>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="assets/vendor/astronomy.browser.min.js"></script>
 
   <script src="assets/night.js"></script>
+  <script src="assets/landscape.js"></script>
+  <script src="assets/calendar.js"></script>
+  <script src="assets/satellite.js"></script>
   <script src="assets/app.js"></script>
 </body>
 </html>

@@ -116,7 +116,7 @@ function haversineKm(lat1, lon1, lat2, lon2){
 // =========================
 // Map init
 // =========================
-const map = L.map('map', { zoomControl: false }).setView([38.09, 127.07], 10);
+const map = L.map('map', { zoomControl:false, fadeAnimation:false }).setView([38.09, 127.07], 10);
 L.control.zoom({ position: 'topleft' }).addTo(map);
 
 let myLocation = null;
@@ -761,7 +761,7 @@ function buildCompassSvgHtml(idPrefix, mwAzDeg){
             <span style="color:#aaa; font-weight:700;">(${Math.round(norm360(mwAzDeg))}°)</span>
           </div>
           <div class="muted" style="margin-top:6px;">
-            보라색 화살표 쪽이 <b>코어 방향</b>입니다.
+            보라색 화살표 쪽이 <b>${targetLabel()} 방향</b>입니다.
           </div>
           <div class="card" style="padding:8px; margin-top:10px;">
             <div class="row-between">
@@ -840,43 +840,109 @@ function cached(point, date) {
   return item && Date.now()-item.ts < 600000 ? item.pack : null;
 }
 
-// Open-Meteo supplies UTC seconds even with timezone=auto. Always request
-// the morning after the chosen evening. Batch nearby candidates in one call.
-async function fetchPacks(points, date, zoneOnly=false) {
-  const query = new URLSearchParams({
-    latitude:points.map(p => p.lat).join(','), longitude:points.map(p => p.lng).join(','),
+// Ask explicitly for independent model runs. The automatic blend is only a
+// fallback and is never counted as independent evidence of agreement.
+async function readForecast(points,date,source) {
+  const localModel = source==='LDPS';
+  const zoneOnly = source==='zone';
+  const fields='cloud_cover,cloud_cover_low,cloud_cover_mid,cloud_cover_high,temperature_2m,dew_point_2m,wind_speed_10m';
+  const query=new URLSearchParams({
+    latitude:points.map(p=>p.lat).join(','), longitude:points.map(p=>p.lng).join(','),
     timezone:'auto', timeformat:'unixtime', wind_speed_unit:'ms',
-    hourly:zoneOnly ? 'cloud_cover' :
-      'cloud_cover,cloud_cover_low,cloud_cover_mid,cloud_cover_high,temperature_2m,dew_point_2m,wind_speed_10m',
-    ...(zoneOnly ? {forecast_days:1} : {start_date:date, end_date:Night.shift(date, 1)})
+    hourly:zoneOnly ? 'cloud_cover' : fields+(localModel?',cloud_cover_2m':''),
+    ...(zoneOnly ? {forecast_days:1} : {start_date:date,end_date:Night.shift(date,1)})
   });
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8500);
+  if (localModel) query.set('models','kma_ldps');
+  if (source==='GFS') query.set('models','ncep_gfs_global');
+  const controller=new AbortController();
+  const timeout=setTimeout(()=>controller.abort(),6500);
   try {
-    const response = await fetch('https://api.open-meteo.com/v1/forecast?' + query, {signal:controller.signal});
-    if (!response.ok) return;
-    const data = await response.json();
-    const records = Array.isArray(data) ? data : [data];
-    if (records.length !== points.length) return;
-    records.forEach((r, i) => {
-      const point = points[i];
-      if (r?.timezone) {
-        try {
-          Night.local(Date.now(), r.timezone);
-          knownZones.set(pointKey(point), r.timezone);
-        } catch { /* Fall back to a visibly labelled time zone. */ }
-      }
-      if (!zoneOnly && r?.hourly?.time?.length && r.hourly.cloud_cover?.some(Number.isFinite)) {
-        cacheForecast(forecastKey(point, date), {
-          hourly:r.hourly, elevation:Number.isFinite(r.elevation) ? r.elevation : null
-        });
-      }
-    });
-  } catch (err) {
-    console.warn('예보를 불러올 수 없습니다.', err.message);
-  } finally {
-    clearTimeout(timeout);
-  }
+    const request=()=>fetch('https://api.open-meteo.com/v1/forecast?'+query,{signal:controller.signal});
+    let res=await request();
+    if (res.status===400 && localModel) {
+      query.set('hourly',fields);
+      res=await request();
+    }
+    if (!res.ok) return [];
+    const data=await res.json();
+    const records=Array.isArray(data)?data:[data];
+    return records.length===points.length ? records : [];
+  } catch { return []; }
+  finally { clearTimeout(timeout); }
+}
+
+async function fetchPacks(points,date,zoneOnly=false) {
+  const kstToday=Night.local(Date.now(),KST).date;
+  const useKma=!zoneOnly && points.every(p=>korea(p.lat,p.lng)) &&
+    date>=Night.shift(kstToday,-1) && date<=Night.shift(kstToday,2);
+  const [global,kma]=await Promise.all([
+    readForecast(points,date,zoneOnly?'zone':'GFS'),
+    useKma ? readForecast(points,date,'LDPS') : []
+  ]);
+  const valid=r=>r?.hourly?.time?.length && r.hourly.cloud_cover?.some(Number.isFinite);
+  const fallback=!zoneOnly && points.some((_,i)=>!valid(global[i])) ?
+    await readForecast(points,date,'auto') : [];
+  points.forEach((point,i)=>{
+    const g=valid(global[i]) ? global[i] : fallback[i];
+    const k=valid(kma[i]) ? kma[i] : null;
+    const tz=g?.timezone || k?.timezone || global[i]?.timezone;
+    if (tz) {
+      try {
+        Night.local(Date.now(),tz);
+        knownZones.set(pointKey(point),tz);
+      } catch { /* The UI flags unknown time zones. */ }
+    }
+    if (!zoneOnly && (valid(g) || k)) {
+      const elev=k?.elevation ?? g?.elevation;
+      cacheForecast(forecastKey(point,date),{
+        hourly:g?.hourly, source:valid(global[i])?'GFS':'자동',
+        kma:k?.hourly, elevation:Number.isFinite(elev)?elev:null
+      });
+    }
+  });
+}
+
+const winterMode=()=>$('winter').checked;
+const targetLabel=()=>winterMode()?'은하 반중심':'은하 중심';
+let profileRequest=null;
+const profiles=new Map();
+async function landscapeFor(point) {
+  profileRequest?.abort();
+  if (!$('geo').checked) return null;
+  const key=pointKey(point);
+  if (profiles.has(key)) return profiles.get(key);
+  const controller=new AbortController();
+  profileRequest=controller;
+  const timeout=setTimeout(()=>controller.abort('timeout'),6500);
+  try {
+    const data=await Landscape.load(point.lat,point.lng,controller.signal);
+    if (data?.ridges.every(Boolean) && data.lights.every(Number.isFinite)) {
+      if (profiles.size>=12) profiles.delete(profiles.keys().next().value);
+      profiles.set(key,data);
+    }
+    return data;
+  } catch { return null; }
+  finally { clearTimeout(timeout); }
+}
+
+function profileStatus(profile) {
+  if (!$('geo').checked) return '능선 미적용 · 도시 광원만 추정';
+  function coverage(n) { return n===180?'반영':n?'일부 확인':'미수신'; }
+  return '능선 '+coverage(profile?.ridges.filter(Boolean).length || 0) +
+    ' · 야간 조명 '+coverage(profile?.lights.filter(Number.isFinite).length || 0);
+}
+
+function barrierMessage(rows,count) {
+  const night=rows.filter(t=>t.sun<=-18);
+  if (!night.length) return '천문학적 밤이 없습니다';
+  if (night.every(t=>t.alt<0)) return targetLabel()+'이 밤새 지평선 아래입니다';
+  const high=night.filter(t=>t.alt>=minAlt());
+  if (!high.length) return '밤중 최고 고도 '+Math.max(...night.map(t=>t.alt)).toFixed(1)+'° · 최소 고도 미달';
+  if (high.every(t=>t.blocked)) return '관측 방향이 산 능선에 가려집니다';
+  const visible=high.filter(t=>!t.blocked && (!count || t.weather));
+  if (!visible.length) return '대상이 보이는 시간의 예보가 없습니다';
+  const closest=visible.reduce((a,b)=>a.score>=b.score?a:b);
+  return '추천 구간 없음 · '+closest.reason;
 }
 
 function setTime(t) {
@@ -932,6 +998,9 @@ async function analyzeData(lat, lng, name=null, selection=null) {
   const date = dateInput.value;
   if (!date || !dateInput.validity.valid) { dateInput.reportValidity(); return; }
   const id = ++analysisId;
+  Calendar.cancel();
+  $('next-good').textContent = '관측 조건 확인 중…';
+  $('geo-status').textContent = $('geo').checked?'능선과 조명 확인 중…':'';
   const point = {lat, lng, name};
   const key = pointKey(point);
   const fallbackZone = korea(lat, lng) ? KST : 'UTC';
@@ -954,27 +1023,31 @@ async function analyzeData(lat, lng, name=null, selection=null) {
   }).openPopup();
   setMode('현지 시각과 예보 확인 중…');
   $('best-date-box').textContent = '관측 조건 확인 중…';
+  const terrain=landscapeFor(point);
   if (inRange(date, maybeZone)) {
     if (!cached(point, date)) await fetchPacks([point], date);
   } else if (!knownZones.has(key) && !korea(lat,lng)) {
     await fetchPacks([point], date, true);
   }
+  const profile=await terrain;
   if (id !== analysisId) return;
   zone = knownZones.get(key) || fallbackZone;
   const uncertain = !knownZones.has(key) && fallbackZone === 'UTC';
   const pack = cached(point, date);
-  const rows = Night.scan({date, zone, lat, lng, minAlt:minAlt(), pack});
+  const settings={zone,lat,lng,minAlt:minAlt(),winter:winterMode(),profile};
+  const rows=Night.scan({...settings,date,pack});
+  $('geo-status').textContent=profileStatus(profile);
   const count = rows.filter(r => r.weather).length;
   const best = Night.bestWindow(rows, count > 0);
   const latest = current.selection;
-  current = {...point, date, rows, best, pack, count, uncertain};
+  current = {...point, date, rows, best, pack, count, uncertain, profile};
   $('zone-name').textContent = uncertain ? 'UTC · 현지 시간대 미확인' : zone;
   updateSlider(rows, latest);
   setMode(count === rows.length ? '시간별 예보 반영' : count ? '일부 시간 예보 누락' :
     inRange(date, zone) ? '예보 미수신 · 구름 제외' : '예보 기간 외 · 구름 제외', count === rows.length);
   if (marker.isPopupOpen()) drawResult();
   else marker.once('popupopen', () => { if (id === analysisId) drawResult(); });
-  compareNights(current);
+  Calendar.begin(current,settings,changeDate);
 }
 
 function metric(v, units, digits=0) {
@@ -992,13 +1065,50 @@ function timeline(rows, index) {
     return `<span style="left:${100*i/(strip.length-1)}%">${clock === '00:00' ? '자정' : clock.slice(0,2)+'시'}</span>`;
   }).join('');
   const bars = strip.map((r, i) => {
-    const tone = r.sun > -18 ? 'light' : r.alt < minAlt() ? 'low' :
+    const tone = r.sun > -18 ? 'light' : r.alt < minAlt() || r.blocked ? 'low' :
       r.score < 50 ? 'poor' : !r.weather ? 'unknown' : r.score >= 75 ? 'great' : 'fair';
     return `<span class="${tone} ${i+start===index?'chosen':''}" style="--h:${Math.max(12,r.score)}%" title="${r.label} · ${r.score}점"></span>`;
   }).join('');
   return `<div class="plot" data-start="${start}" data-end="${end}">${bars}</div>
     <div class="scale plot-scale">${ticks}</div>
     <div class="plot-key"><span>추천</span><span>가능</span><span>예보 없음</span><span>미달</span><span>낮·박명</span></div>`;
+}
+
+// A 120-degree panorama centred on the selected bearing. These columns
+// represent measured directions, not a photographic rendering of the site.
+function panorama(profile,r) {
+  const center=Math.round(r.az/2);
+  const samples=Array.from({length:61},(_,i)=>{
+    const index=(center+i-30+180)%180;
+    return {ridge:profile.ridges[index], light:profile.lights[index]};
+  });
+  if (!samples.some(s=>s.ridge || s.light!==null)) return '';
+  const max=Math.min(90,Math.max(30,Math.ceil((Math.max(r.alt,...samples.map(s=>s.ridge?.angle||0))+3)/10)*10));
+  const y=alt=>94-alt*80/max;
+  const columns=samples.map(({ridge,light},i)=>{
+    const x=i*4+24;
+    const terrain=ridge ? `<path d="M${x} 94V${y(ridge.angle)}" stroke="#77c5bd" stroke-width="4.1"/>` :
+      `<rect x="${x-2}" y="14" width="4" height="80" fill="#384354"/>`;
+    const glow=light===null?'#384354':`rgb(${Math.round(23+232*light)},${Math.round(45+145*light)},74)`;
+    return terrain+`<rect x="${x-2}" y="99" width="4" height="6" fill="${glow}"/>`;
+  }).join('');
+  return `<details class="popup-details">
+    <summary class="popup-summary">관측 방향 능선과 야간 조명</summary>
+    <div class="popup-details-content">
+      <svg viewBox="0 0 288 128" width="100%" role="img" aria-label="선택 방위 좌우 60도 능선과 야간 조명">
+        <rect x="22" y="14" width="244" height="80" fill="#081624"/>
+        ${columns}
+        <path d="M22 94H266 M22 54H266 M22 14H266" stroke="#8397ab" stroke-opacity=".4"/>
+        <path d="M144 8V98" stroke="#ff95cf" stroke-dasharray="3 3"/>
+        ${r.alt>=0?`<circle cx="144" cy="${y(r.alt)}" r="4" fill="#ff95cf" stroke="#fff"/>`:''}
+        <g fill="#c4d6e8" font-size="10" text-anchor="end"><text x="20" y="17">${max}°</text>
+        <text x="20" y="57">${max/2}°</text><text x="20" y="96">0°</text></g>
+        <g fill="#c4d6e8" font-size="10" text-anchor="middle">${[-60,-30,0,30,60].map(d=>
+          `<text x="${144+d*2}" y="119">${norm360(center*2+d)}°</text>`).join('')}</g>
+      </svg>
+      <div class="meta">민트색은 능선, 분홍색은 대상 방향입니다. 아래 띠가 주황색에 가까울수록 야간 조명이 강합니다. 회색은 자료가 없습니다.</div>
+    </div>
+  </details>`;
 }
 
 function drawResult() {
@@ -1010,18 +1120,22 @@ function drawResult() {
   const dir = azToCompassKR(r.az) + ' ' + Math.round(r.az)%360 + '°';
   const prefix = 'direction-' + analysisId;
   window.__lastPopupCompassPrefix = prefix;
-  lastMWAzDeg = r.alt >= 0 ? r.az : null;
+  lastMWAzDeg = r.alt >= 0 && !r.blocked ? r.az : null;
   if (coreLine) map.removeLayer(coreLine);
   if (lastMWAzDeg !== null) {
-    const theta = r.az * Math.PI/180;
-    const dy = 0.5 * Math.cos(theta), dx = 0.5 * Math.sin(theta) / Math.cos(lat * Math.PI/180);
-    coreLine = L.polyline([[lat,lng],[lat+dy,lng+dx]], {color:'#ff8dd1',weight:3,dashArray:'5,8',interactive:false}).addTo(map);
+    const end = Landscape.destination(lat,lng,r.az,50000);
+    coreLine = L.polyline([[lat,lng],end], {color:'#ff8dd1',weight:3,dashArray:'5,8',interactive:false}).addTo(map);
   }
   const span = best && (rows[best.start].label + (best.end===best.start ? ' 한 시점' : ' – ' + rows[best.end].label));
-  const barrier = !rows.some(t => t.sun <= -18) ? '천문학적 밤이 없습니다' :
-    !rows.some(t => t.sun <= -18 && t.alt >= minAlt()) ? '어두운 시간에 코어가 낮습니다' :
-    count && count < rows.length ? '확인된 예보에서 추천 구간 없음' : '추천 조건에 맞는 시간이 없습니다';
+  const barrier = best ? '' : barrierMessage(rows,count);
   const light = r.light;
+  const ridgeText=r.ridge ? (r.ridge.angle>0 ?
+    metric(r.ridge.angle,'°',1)+' · '+metric(r.ridge.distance/1000,' km',2) : '평탄 · 0°') :
+    $('geo').checked ? '자료 미확인' : '미적용';
+  const lightText=light.brightness===null ?
+    (light.penalty>=5 ? escapeHtml(light.name)+' 영향 추정' : '자료 미확인') :
+    '상대 밝기 '+metric(light.brightness*100,' / 100');
+  const confidence=Night.confidence(w,r.ms,Date.now());
   const risk = w && w.wind !== null && windPenalty(w.wind,pack.elevation) >= 4;
   const dew = w && w.temp !== null && w.dew !== null && w.temp-w.dew <= 2;
   const phase = ['🌑','🌒','🌓','🌔','🌕','🌖','🌗','🌘'][Math.round(Astronomy.MoonPhase(new Date(r.ms))/45)%8];
@@ -1031,12 +1145,16 @@ function drawResult() {
   el.className = 'result';
   el.innerHTML = `
     <h2>${escapeHtml(name || '선택한 관측지')}</h2>
-    <div class="meta">${date} 밤 · ${timeZone}</div>
-    <div class="peak">
-      <div class="row-between"><b>${status}</b>
+    <div class="meta">${date} 밤 · ${timeZone} · ${targetLabel()}</div>
+    <div class="peak ${peak?'':'unavailable'}">
+      <div class="row-between"><b>${peak?status:'이 밤의 관측 제한'}</b>
         ${peak ? `<strong>${peak.score}점</strong>` : ''}</div>
       <div class="interval">${span || barrier}</div>
-      ${peak ? `<button id="jump-peak">최적 ${peak.label} · ${azToCompassKR(peak.az)} ${Math.round(peak.az)%360}° 보기</button>` : ''}
+      ${peak ? `<button id="jump-peak">최적 ${peak.label} · ${azToCompassKR(peak.az)} ${Math.round(peak.az)%360}° 보기</button>` :
+        `<button id="jump-next" disabled>다음 후보 찾는 중…</button>`}
+      ${!peak && rows.every(t=>t.sun>-18 || t.alt<minAlt()) ?
+        `<button id="change-target">${winterMode()?'여름 은하 중심':'겨울 은하 반중심'} 확인하기</button>` : ''}
+      ${winterMode()?'<div class="winter-tip">겨울 은하수는 희미합니다. 점수는 촬영 여건을 나타냅니다.</div>':''}
     </div>
     <div class="result-time">
       <button data-step="-1" aria-label="15분 전" ${index===0?'disabled':''}>‹</button>
@@ -1045,33 +1163,52 @@ function drawResult() {
     </div>
     ${timeline(rows,index)}
     <dl>
-      <dt>은하수 중심</dt><dd>${dir} · 고도 ${metric(r.alt,'°',1)}</dd>
+      <dt>${targetLabel()}</dt><dd>${dir} · 고도 ${metric(r.alt,'°',1)}</dd>
       <dt>태양 고도</dt><dd>${metric(r.sun,'°',1)} · ${r.sun <= -18 ? '천문학적 밤' : r.sun >= 0 ? '낮' : '박명'}</dd>
       <dt>달 밝은 면</dt><dd>${phase} ${metric(r.fraction*100,'%')} · ${moon}</dd>
       <dt>구름</dt><dd>${w ? `전체 ${metric(w.total,'%')} · 상층 ${metric(w.high,'%')}` : '예보 없음 · 구름 제외'}</dd>
-      <dt>광해 추정</dt><dd>${light.penalty >= 5 ? escapeHtml(light.name)+' 방면 영향 주의' : '주변 광원 확인 필요'}</dd>
+      <dt>예보 신뢰도</dt><dd>${confidence}${w ? ' · '+w.source : ''}</dd>
+      <dt>방향별 능선</dt><dd class="${r.blocked?'risk':''}">${ridgeText}</dd>
+      <dt>방향별 광해</dt><dd>${lightText}</dd>
       ${risk || dew ? `<dt>촬영 주의</dt><dd class="risk">${[risk?'바람 흔들림':'',dew?'렌즈 결로':''].filter(Boolean).join(' · ')}</dd>` : ''}
     </dl>
     <details class="popup-details">
-      <summary class="popup-summary">달·날씨 상세 정보</summary>
+      <summary class="popup-summary">예보 비교 · 달 · 지형 상세</summary>
       <div class="popup-details-content">
-        달 고도 ${metric(r.moonAlt,'°',1)} · 코어와 각거리 ${metric(r.gap,'°')}<br>
+        <div class="model-pair">
+          <div>기상청 LDPS<b>${metric(w?.local,'%')}</b></div>
+          <div>${pack?.source==='자동'?'자동 예보':'미국 GFS'}<b>${metric(w?.global,'%')}</b></div>
+        </div>
+        운량 차이 ${metric(w?.delta,'%p')} · 지상 안개 비율 ${metric(w?.fog,'%')}<br>
+        <div class="meta">신뢰도는 예보 간 차이와 남은 시간 기준입니다. 대시는 자료 없음입니다.</div>
+        <hr>
+        달 고도 ${metric(r.moonAlt,'°',1)} · 대상과 각거리 ${metric(r.gap,'°')}<br>
         하층운 ${metric(w?.low,'%')} · 중층운 ${metric(w?.mid,'%')}<br>
         기온 ${metric(w?.temp,'°C',1)} · 이슬점 ${metric(w?.dew,'°C',1)}<br>
         풍속 ${metric(w?.wind,' m/s',1)} · 해발 ${metric(pack?.elevation,' m')}<br>
+        능선은 20km 내 지형의 추정 고도각입니다.<br>
+        ${r.ridge && r.alt>=0 ? '대상과 능선 차이 '+metric(r.alt-r.ridge.angle,'°',1)+'<br>':''}
+        ${light.brightness!==null?'VIIRS 2016 야간 조명 · 50km 부채꼴 상대값':'야간 영상 미적용 · 국내 도시 거리 추정'}<br>
         ${lat.toFixed(5)}, ${lng.toFixed(5)} · 최소 고도 ${minAlt()}°<br>
         <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo</a> 시간별 예보 · 15분 보간
       </div>
     </details>
-    ${r.alt >= 0 ? `<details class="popup-details"><summary class="popup-summary">은하수 방향 보기</summary>
+    ${lastMWAzDeg !== null ? `<details class="popup-details"><summary class="popup-summary">은하수 방향 보기</summary>
       <div class="popup-details-content">${buildCompassSvgHtml(prefix,r.az)}</div></details>` : ''}
+    ${current.profile ? panorama(current.profile,r):''}
     <div class="result-actions"><button id="save-spot">장소 저장</button><button id="save-image">이미지 저장</button></div>
     <div class="meta">점수는 관측 적합도이며 성공 확률과 다릅니다.</div>`;
   const popup = marker.getPopup();
   const previous = popup.getElement()?.querySelector('.result');
-  el.querySelectorAll('details').forEach((d,i) => {
-    d.open = !!previous?.querySelectorAll('details')[i]?.open;
+  el.querySelectorAll('details').forEach(d => {
+    d.open = Array.from(previous?.querySelectorAll('details')||[]).some(old=>
+      old.open && old.querySelector('summary').textContent===d.querySelector('summary').textContent);
     d.addEventListener('toggle', () => popup.update());
+  });
+  const next=el.querySelector('#jump-next');
+  if (next) Calendar.bindJump(next);
+  el.querySelector('#change-target')?.addEventListener('click',()=>{
+    document.querySelector('input[name="target"]:not(:checked)').click();
   });
   el.querySelector('#jump-peak')?.addEventListener('click', () => selectSlot(best.peak));
   el.querySelectorAll('[data-step]').forEach(b => b.onclick = () => selectSlot(index+Number(b.dataset.step)));
@@ -1095,33 +1232,6 @@ function selectSlot(index) {
   const rows = current?.rows || Night.slots(dateInput.value, zone);
   setTime(rows[slider.value]);
   if (current?.rows) drawResult();
-}
-
-async function compareNights(point) {
-  const {lat, lng, date} = point;
-  const id = analysisId;
-  const box = $('best-date-box');
-  box.textContent = '30일간의 밤을 비교하고 있습니다…';
-  const options = [];
-  for (let i=0; i<30; i++) {
-    if (i%3 === 0) await new Promise(resolve => setTimeout(resolve, 8));
-    if (id !== analysisId) return;
-    const day = Night.shift(date,i);
-    if (day > dateInput.max) break;
-    const rows = Night.scan({lat,lng,date:day,zone,minAlt:minAlt(),quick:true});
-    const best = Night.bestWindow(rows);
-    if (best) options.push({day, peak:rows[best.peak], length:best.end-best.start});
-  }
-  options.sort((a,b) => b.peak.score-a.peak.score || b.length-a.length);
-  box.replaceChildren();
-  if (!options.length) box.textContent = '이 기간에 조건을 충족하는 밤이 없습니다.';
-  for (const {day,peak} of options.slice(0,3)) {
-    const button = document.createElement('button');
-    button.className = 'row-between';
-    button.innerHTML = `<b>${day.slice(5).replace('-', '/')} 밤</b><span>${peak.label}</span><strong>${peak.score}점</strong>`;
-    button.onclick = () => changeDate(day,peak);
-    box.append(button);
-  }
 }
 
 window.capturePopup = function(ev, btnElement) {
@@ -1288,7 +1398,7 @@ $('btn-simulate').addEventListener('click', async () => {
   try {
     for (const [index,spot] of candidates.entries()) {
       if (id !== rankingId) return;
-      const rows = Night.scan({...spot, date, zone:KST, minAlt:floor, quick:true});
+      const rows = Night.scan({...spot, date, zone:KST, minAlt:floor,winter:winterMode(), quick:true});
       const win = Night.bestWindow(rows);
       if (win) {
         const km = base ? haversineKm(spot.lat,spot.lng,base.lat,base.lng) : null;
@@ -1310,7 +1420,7 @@ $('btn-simulate').addEventListener('click', async () => {
         if (!pack) { missing++; continue; }
         const elev = pack.elevation;
         if (point.isGrid && (elev === null || elev < 3)) continue;
-        const rows = Night.scan({...point,date,zone:KST,minAlt:floor,pack,quick:true});
+        const rows = Night.scan({...point,date,zone:KST,minAlt:floor,winter:winterMode(),pack,quick:true});
         const win = Night.bestWindow(rows,true);
         if (!win) continue;
         const peak = rows[win.peak];
@@ -1325,7 +1435,7 @@ $('btn-simulate').addEventListener('click', async () => {
     results.sort((a,b) => b.rank-a.rank);
     box.replaceChildren();
     msg.textContent = (results.length ?
-      '표시 점수는 관측 적합도입니다. 순위에는 해발·풍속' +
+      '후보 선별은 도시 광해 기준입니다. 선택하면 능선·야간 조명을 추가 반영합니다. 순위에는 해발·풍속' +
       (base ? (myLocation ? '·저장한 내 위치' : '·선택 지점') + '에서의 직선거리' : '') +
       '도 반영합니다. 격자 후보는 출입 가능 여부를 확인하세요.' :
       '추천 가능한 관측지가 없습니다.') + (missing ? ` 예보 미수신 ${missing}곳 제외.` : '');
@@ -1409,4 +1519,12 @@ map.on('click', e => {
   if (Math.abs(lat) > 85) return;
   analyzeData(lat,lng);
 });
+document.querySelectorAll('input[name="target"]').forEach(input=>input.onchange=()=>{
+  $('target-note').textContent=winterMode() ?
+    '어두운 겨울 은하수의 대표 방향인 은하 반중심을 계산합니다.' :
+    '궁수자리 쪽 밝은 중심부를 기준으로 계산합니다.';
+  changeDate(dateInput.value);
+});
+$('geo').onchange=()=>changeDate(dateInput.value);
+installSatellite(map);
 changeDate(Night.local(Date.now(),zone).date,{clock:'22:00'});

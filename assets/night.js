@@ -74,8 +74,37 @@ const Night = (function (A) {
     }
     const total = cloud('');
     if (total === null) return null;
-    return {total, low:cloud('_low'), mid:cloud('_mid'), high:cloud('_high'),
+    return {total, fog:cloud('_2m'), low:cloud('_low'), mid:cloud('_mid'), high:cloud('_high'),
       temp:sample('temperature_2m'), dew:sample('dew_point_2m'), wind:sample('wind_speed_10m')};
+  }
+
+  function forecast(pack, ms) {
+    const global = weatherAt(pack?.hourly,ms);
+    const local = weatherAt(pack?.kma,ms);
+    if (!global && !local) return null;
+    const pair = local && global && pack.source === 'GFS';
+    const w = {...(local || global)};
+    if (pair) {
+      for (const key of ['total','low','mid','high']) {
+        const a = local[key], b = global[key];
+        w[key] = a === null || b === null ? a ?? b : (a+b)/2;
+      }
+    }
+    for (const key of ['dew','temp','wind']) w[key] ??= global?.[key] ?? null;
+    w.local = local?.total ?? null;
+    w.global = global?.total ?? null;
+    w.delta = pair ? Math.abs(local.total-global.total) : null;
+    w.source = pair ? 'LDPS + GFS' : local ? 'LDPS' : pack.source || '자동';
+    return w;
+  }
+
+  function confidence(w,ms,now) {
+    if (!w) return '미확인';
+    const hours = (ms-now)/3600000;
+    if (hours < 0) return '지난 시각';
+    if (hours > 72 || w.delta >= 30) return '낮음';
+    if (w.delta == null) return '단일 모델 · 비교 불가';
+    return hours <= 24 && w.delta <= 10 ? '높음' : '보통';
   }
 
   function separation(alt1, az1, alt2, az2) {
@@ -114,10 +143,13 @@ const Night = (function (A) {
     };
   }
 
-  function sky(ms, observer, minAlt, quick) {
+  function sky(ms, observer, minAlt, quick, winter) {
     const t = A.MakeTime(new Date(ms));
     // Sgr A* in J2000, rotated to the observer's horizon of date.
-    const v = A.VectorFromSphere(new A.Spherical(-29.0078, 266.4168, 1), t);
+    // For the winter band, use Galactic longitude 180°, latitude 0°.
+    const v = winter
+      ? A.RotateVector(A.Rotation_GAL_EQJ(), A.VectorFromSphere(new A.Spherical(0,180,1),t))
+      : A.VectorFromSphere(new A.Spherical(-29.0078,266.4168,1),t);
     const core = A.HorizonFromVector(A.RotateVector(A.Rotation_EQJ_HOR(t, observer), v), 'normal');
     if (quick && core.lat < minAlt) return null;
     function position(body, refraction) {
@@ -138,29 +170,46 @@ const Night = (function (A) {
     const moonLoss = moonAlt <= 0 ? 0 : fraction ** 1.5 *
       (24 + 40 * Math.sin(moonAlt*rad) + 38 * Math.exp(-gap/32)) * Math.min(1, moonAlt/5);
     const cloudLoss = weather ? Math.max(weather.total * 0.8,
-      (weather.low ?? 0)*0.85, (weather.mid ?? 0)*0.8, (weather.high ?? 0)*0.9) : 0;
+      (weather.fog ?? 0), (weather.low ?? 0)*0.85, (weather.mid ?? 0)*0.8, (weather.high ?? 0)*0.9) : 0;
     const height = 100 * (1 - Math.exp(-Math.max(0, alt)/12));
-    const score = sun > -18 || alt < minAlt ? 0 :
+    const target = sky.winter ? '반중심' : '코어';
+    const blocked = sky.ridge != null && alt <= sky.ridge.angle;
+    const score = sun > -18 || alt < minAlt || blocked ? 0 :
       Math.round(clamp(height - moonLoss - cloudLoss - light.penalty, 0, 100));
     let reason;
     if (sun > -18) reason = sun >= 0 ? '낮 · 태양이 떠 있습니다' : '박명 · 하늘이 아직 밝습니다';
-    else if (alt < minAlt) reason = alt < 0 ? '코어가 지평선 아래입니다' : '설정한 최소 고도 미만입니다';
+    else if (alt < 0) reason = target + ' 지평선 아래';
+    else if (blocked) reason = '산 능선에 가려지는 방향입니다';
+    else if (alt < minAlt) reason = '설정한 최소 고도 미만입니다';
     else if (score >= 50) reason = !weather ? '예보 미확인 · 천문 조건 양호' :
       score >= 75 ? '관측 추천' : '관측 가능 · 현장 확인';
     else if (cloudLoss >= Math.max(10, moonLoss, light.penalty)) reason = '구름 간섭이 큽니다';
     else if (moonLoss >= Math.max(10, light.penalty)) reason = '달빛 간섭이 큽니다';
-    else reason = light.penalty >= 10 ? '도시 광해 주의' : '코어 고도가 낮습니다';
-    return {score, reason, moonLoss, cloudLoss};
+    else reason = light.penalty >= 10 ? '야간 광원 주의' : target + ' 고도가 낮습니다';
+    return {score, reason, moonLoss, cloudLoss, blocked};
   }
 
-  function scan({date, zone, lat, lng, minAlt=10, pack=null, quick=false}) {
-    const observer = new A.Observer(lat, lng, pack?.elevation ?? 0);
+  function lineOfSight(profile, az, alt, fallback) {
+    const index = Math.round(az/2)%180;
+    const ridge = profile?.ridges[index] ?? null;
+    const brightness = profile?.lights[index] ?? null;
+    // Relative brightness only. Prefer local image sampling over city radii.
+    const light = brightness === null ? {...fallback,brightness:null} :
+      {name:'VIIRS', brightness, penalty:Math.min(60,brightness*105) *
+        (1-0.45*Math.sin(Math.max(0,alt)*rad))};
+    return {ridge,light};
+  }
+
+  function scan({date, zone, lat, lng, minAlt=10, pack=null, quick=false, winter=false, profile=null}) {
+    const observer = new A.Observer(lat, lng, profile?.ground ?? pack?.elevation ?? 0);
     const lights = cityLights(lat, lng);
     return slots(date, zone).map(t => {
-      const coords = sky(t.ms, observer, minAlt, quick);
+      const coords = sky(t.ms, observer, minAlt, quick, winter);
       if (!coords) return {...t, score:0};
-      const weather = weatherAt(pack?.hourly, t.ms);
-      const light = lights(coords.az);
+      const weather = forecast(pack,t.ms);
+      const {ridge,light} = lineOfSight(profile,coords.az,coords.alt,lights(coords.az));
+      coords.ridge = ridge;
+      coords.winter = winter;
       return {...t, ...coords, weather, light, ...grade(coords, weather, light, minAlt)};
     });
   }
@@ -183,7 +232,16 @@ const Night = (function (A) {
     return best;
   }
 
-  return {local, shift, slots, weatherAt, separation, cityLights, grade, scan, bestWindow};
+  function summary(options) {
+    const rows = scan({...options,quick:true,pack:null});
+    const best = bestWindow(rows);
+    if (!best) return {day:options.date,score:0};
+    const {clock,label,ms,score} = rows[best.peak];
+    return {day:options.date,score,clock,label,ms,length:best.end-best.start};
+  }
+
+  return {local, shift, slots, weatherAt, forecast, confidence, separation, cityLights,
+    grade, scan, bestWindow, lineOfSight, summary};
 })(typeof module === 'object' ? require('./vendor/astronomy.browser.min.js') : Astronomy);
 
 if (typeof module === 'object') module.exports = Night;
