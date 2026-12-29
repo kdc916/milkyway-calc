@@ -2,8 +2,8 @@
 <html lang="ko">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>은하수 관측 확률 계산기 Pro Max</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>은하수 관측 계산기 2.0</title>
 
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
   <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
@@ -25,47 +25,115 @@
   </div>
 
   <div id="ui-panel" class="collapsed" aria-label="컨트롤 패널">
-    <div class="mobile-handle" id="mobile-toggle" aria-label="패널 열고 닫기"></div>
-
-    <div class="ui-section beginner-hero">
-      <div class="ui-title">초보자 모드</div>
-      <div class="beginner-score">지도에서 장소를 누르면 바로 판정</div>
-      <div class="beginner-steps">
-        <div><b>1</b><span>날짜를 고르세요. 14일 이내면 구름까지 반영됩니다.</span></div>
-        <div><b>2</b><span>지도 위 추천 마커나 원하는 지점을 누르세요.</span></div>
-        <div><b>3</b><span>팝업의 점수, 추천 시간, 방향만 보면 됩니다.</span></div>
+    <button class="mobile-handle" id="mobile-toggle" aria-expanded="false">
+      <span>관측 설정</span><span id="mobile-night"></span>
+    </button>
+    <header class="planner-title">
+      <svg width="40" height="40" viewBox="0 0 40 40" fill="none" aria-hidden="true">
+        <circle cx="20" cy="20" r="17" stroke="#65e1cf" stroke-opacity=".5"/>
+        <ellipse cx="20" cy="20" rx="22" ry="6" transform="rotate(-36 20 20)" stroke="#65e1cf" stroke-width="1.6"/>
+        <path d="M20 10L22 18L30 20L22 22L20 30L18 22L10 20L18 18Z" fill="#fff"/>
+      </svg>
+      <div><small>MILKY WAY &nbsp; / &nbsp; PLANNER 2.0</small><h1>은하수 관측 계산기</h1></div>
+    </header>
+    <fieldset class="target-picker">
+      <legend>관측 대상</legend>
+      <label><input type="radio" name="target" value="core" checked><span>여름 · 은하 중심</span></label>
+      <label><input type="radio" name="target" value="winter" id="winter"><span>겨울 · 은하 반중심</span></label>
+    </fieldset>
+    <div class="notice-text target-note" id="target-note">궁수자리 쪽 밝은 중심부를 기준으로 계산합니다.</div>
+    <section class="ui-section plan">
+      <div class="row-between"><label for="obs-date" class="ui-title">관측 시작일</label><span id="zone-name">Asia/Seoul</span></div>
+      <div class="date-controls">
+        <button id="prev-night" aria-label="전날">‹</button>
+        <input type="date" id="obs-date" min="1900-01-01" max="2100-12-31" required>
+        <button id="next-night" aria-label="다음 날">›</button>
+        <button id="btn-today">오늘</button>
       </div>
-      <button id="btn-help-toggle" class="help-toggle" type="button">
-        <span>판정 기준 보기</span>
-        <span class="badge" id="help-badge">OPEN</span>
-      </button>
-      <div id="help-body" class="help-body">
-        <strong>80점 이상</strong>: 초보자도 도전하기 좋음<br>
-        <strong>60~79점</strong>: 조건이 괜찮지만 구름과 달을 확인<br>
-        <strong>60점 미만</strong>: 다른 날짜나 더 어두운 지역 추천
-        <hr class="help-hr">
-        지도 색은 빛공해입니다. 흰색/파란색에 가까울수록 어둡고, 빨강에 가까울수록 은하수가 흐려집니다.
-      </div>
-    </div>
-
-    <div class="ui-section">
-      <div class="ui-title">오늘의 시작점</div>
-      <div class="card beginner-card">
-        <div class="row-between">
-          <div>
-            <div class="toggle-title">추천 관측지 마커</div>
-            <div class="toggle-sub">지도 위 별표 마커를 누르면 바로 분석합니다.</div>
-          </div>
-          <span class="chip">추천</span>
-        </div>
-      </div>
-      <div class="beginner-spot-select-wrap">
-        <select id="beginner-spot-select" class="beginner-spot-select" aria-label="추천 관측지 선택">
-          <option value="">추천 관측지 선택...</option>
+      <div class="row-between"><label for="obs-time">현지 시각</label><output id="time-text" for="obs-time"></output></div>
+      <input type="range" id="obs-time" min="0" max="95" value="40">
+      <div class="scale"><span>정오</span><span>18시</span><span>자정</span><span>06시</span><span>정오</span></div>
+      <div class="row-between">
+        <label for="min-alt">최소 고도</label>
+        <select id="min-alt">
+          <option value="5">5° · 트인 지평선</option>
+          <option value="10" selected>10° · 기본</option>
+          <option value="15">15° · 낮은 산</option>
+          <option value="20">20° · 높은 산</option>
+          <option value="25">25° 이상</option>
         </select>
       </div>
+      <label class="geo-option"><input type="checkbox" id="geo" checked>능선과 방향별 야간 조명 반영</label>
+      <div class="notice-text" id="geo-status"></div>
+      <div id="mode-badge" class="mode-badge" role="status"></div>
+    </section>
+    <div class="ui-section">
+      <div class="ui-title">관측 장소</div>
+      <select id="beginner-spot-select" class="beginner-spot-select" aria-label="추천 관측지 선택"></select>
+      <div class="notice-text">지도에서 원하는 지점이나 별표를 눌러도 됩니다.</div>
     </div>
-
+    <div class="ui-section">
+      <div class="row-between"><div class="ui-title">다음 관측 후보</div><span class="tiny">선택일 이후 366일</span></div>
+      <div id="next-good">장소를 선택해 주세요.</div>
+      <button id="open-year" disabled>연간 관측 달력 열기</button>
+      <div class="notice-text">달력과 다음 후보는 구름 예보를 제외합니다. 날짜를 선택하면 예보까지 다시 계산합니다.</div>
+    </div>
+    <section class="ui-section sat-controls">
+      <label><input type="checkbox" id="satellite-toggle">위성 구름 지도 · 히마와리</label>
+      <div class="sat-options">
+        <div class="flex-row">
+          <select id="sat-lag" aria-label="위성 영상 시점"><option value="0">최근 영상</option><option value="30">약 30분 전</option><option value="60">약 1시간 전</option></select>
+          <button id="sat-refresh">새로고침</button>
+        </div>
+        <label>투명도<input type="range" id="sat-opacity" min="0.1" max="1" step="0.05" value="0.65"></label>
+        <div id="sat-status" role="status"></div>
+        <div class="notice-text">선택 날짜와 무관한 최근 적외 영상입니다. 밝을수록 온도가 낮으며 낮은 구름은 잘 구별되지 않습니다. 10분마다 갱신합니다.</div>
+      </div>
+    </section>
+    <div class="ui-section">
+      <div class="ui-title">장소 검색</div>
+      <div class="flex-row">
+        <input type="text" id="search-input" placeholder="지명 또는 위도, 경도" autocomplete="off">
+        <button id="btn-search">검색</button>
+      </div>
+      <div id="search-status"></div>
+      <div id="search-results"></div>
+      <button id="btn-clear-results" class="btn-clear-results">검색 결과 닫기</button>
+      <div class="notice-text">좌표 예시  38.09, 127.07</div>
+    </div>
+    <div class="ui-section">
+      <div class="ui-title">저장한 장소</div>
+      <div class="flex-row">
+        <select id="favorite-spots"><option value="">저장한 장소 선택...</option></select>
+        <button id="btn-del-fav" class="btn-danger">삭제</button>
+      </div>
+    </div>
+    <section class="ui-section">
+      <div class="row-between"><div class="ui-title">좋은 밤 찾기</div><span class="tiny">선택일부터 30일</span></div>
+      <div id="best-date-box">장소를 선택해 주세요.</div>
+      <div class="notice-text">선택한 장소의 천문 조건과 지형·광해 추정으로 비교합니다. 날짜를 누르면 예보를 확인합니다.</div>
+      <button id="btn-simulate" class="btn-simulate">국내 관측지 비교</button>
+      <div id="progress-container"><div id="progress-bar"></div></div>
+      <div id="simulate-msg" class="notice-text" role="status"></div>
+      <div id="rank-box"></div>
+      <button id="btn-help-toggle" class="help-toggle" type="button">
+        판정 기준 보기<span class="badge" id="help-badge"></span>
+      </button>
+      <div id="help-body" class="help-body">
+        점수는 관측 여건을 비교하는 지수입니다. 실제 관측 성공 확률과 다릅니다.
+        태양이 지평선 아래 18°까지 내려가고 대상이 설정 고도 이상이고 확인된 능선을 넘을 때만 점수를 매깁니다.
+        <hr class="help-hr">
+        75점 이상 추천 · 50~74점 관측 가능 · 50점 미만 비추천.
+        15분 간격으로 최고점의 85% 이상이면서 50점 이상인 연속 구간을 표시합니다.
+        시간별 구름 예보는 중간 시각을 선형 보간합니다. 예보가 없으면 구름을 제외한 참고 점수입니다.
+        <hr class="help-hr">
+        예보 신뢰도는 운량 예측 차이와 남은 시간으로 정합니다. 24시간 내 두 모델 차이가 10%p 이하면 높음, 30%p 이상 또는 72시간 초과면 낮음입니다. 실제 적중률은 아닙니다.
+        <hr class="help-hr">
+        지형은 Mapzen 표고 자료로 20km 이내 능선을 추정합니다. 나무와 건물은 제외됩니다.
+        야간 조명은 NASA VIIRS 2016 영상에서 방위별 50km까지 상대 밝기를 비교하며, 수신 실패 시 국내 17개 도시 추정을 사용합니다. 지도 오버레이는 참고용입니다.
+        주변 조명과 산 능선, 출입 가능 여부는 별도로 확인하세요.
+      </div>
+    </section>
     <div class="ui-section">
       <div class="ui-title">실시간 방향 안내</div>
       <div class="toggle">
@@ -81,27 +149,6 @@
         <div class="muted" id="compass-status">OFF</div>
       </div>
     </div>
-
-    <div class="ui-section">
-      <div class="ui-title">장소 검색</div>
-      <div class="flex-row">
-        <input type="text" id="search-input" placeholder="예: 강릉, 태백, 합천" autocomplete="off">
-        <button id="btn-search">검색</button>
-      </div>
-      <div id="search-status"></div>
-      <div id="search-results"></div>
-      <button id="btn-clear-results" class="btn-clear-results">검색 결과 닫기</button>
-      <div class="notice-text">검색 후 결과를 누르면 지도가 이동하고 바로 분석합니다.</div>
-    </div>
-
-    <div class="ui-section">
-      <div class="ui-title">저장한 장소</div>
-      <div class="flex-row">
-        <select id="favorite-spots"><option value="">저장한 장소 선택...</option></select>
-        <button id="btn-del-fav" class="btn-danger">삭제</button>
-      </div>
-    </div>
-
     <div class="ui-section">
       <div class="ui-title">지도 보기</div>
       <select id="map-theme">
@@ -110,42 +157,32 @@
         <option value="standard">일반 지도</option>
       </select>
     </div>
-
     <div class="ui-section">
       <div class="ui-title">빛공해 지도</div>
       <label><input type="checkbox" id="light-pollution-toggle" checked> 빛공해 오버레이 켜기</label>
       <div class="opacity-control"><span class="opacity-label">투명도 (<span id="opacity-val">60</span>%)</span><input type="range" id="lp-opacity" min="0" max="1" step="0.1" value="0.6"></div>
     </div>
-
-    <div class="ui-section">
-      <div class="ui-title">관측 날짜</div>
-      <div class="flex-row"><input type="date" id="obs-date"><button id="btn-today">오늘</button></div>
-      <div class="notice-text">14일 이내 날짜는 구름 예보까지 반영합니다. 그 이후는 달, 은하수 위치, 빛공해 중심으로 봅니다.</div>
-      <div id="mode-badge" class="mode-badge mode-weather">MODE: Weather ON</div>
-    </div>
-
-    <div class="ui-section">
-      <div class="ui-title">관측 시간</div>
-      <div class="time-display-box" id="time-text">22:00</div>
-      <input type="range" id="obs-time" min="0" max="23" value="22">
-    </div>
-
-    <div class="ui-section" id="best-date-section">
-      <div class="ui-title">가까운 좋은 날짜</div>
-      <div class="card" id="best-date-box">계산 중...</div>
-      <button id="btn-simulate" class="btn-simulate">선택한 날짜의 쉬운 추천지 찾기</button>
-      <div id="progress-container"><div id="progress-bar"></div></div>
-      <div class="card" id="rank-box"></div>
-      <div id="simulate-msg" class="notice-text"></div>
-      <div class="notice-text">추천지는 은하수 고도, 달, 구름, 빛공해 방향, 고도, 바람, 이동거리를 함께 계산합니다.</div>
-    </div>
   </div>
 
   <div id="map"></div>
+  <button id="sat-badge" title="위성 지도 끄기" hidden></button>
+  <dialog id="annual" aria-labelledby="calendar-title">
+    <header>
+      <div class="row-between"><h2 id="calendar-title">연간 관측 달력</h2><button id="close-year" aria-label="닫기">닫기</button></div>
+      <div id="year-site"></div>
+      <div class="year-controls"><button id="year-prev" aria-label="이전 연도">‹</button><b id="year-name"></b><button id="year-next" aria-label="다음 연도">›</button><span id="year-progress"></span></div>
+      <div class="year-key"><span>75점 이상</span><span>50점 이상</span><span>후보 없음</span> · 구름 제외</div>
+    </header>
+    <div id="months"></div>
+  </dialog>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/suncalc/1.9.0/suncalc.min.js"></script>
+  <script src="assets/vendor/astronomy.browser.min.js"></script>
 
+  <script src="assets/night.js"></script>
+  <script src="assets/landscape.js"></script>
+  <script src="assets/calendar.js"></script>
+  <script src="assets/satellite.js"></script>
   <script src="assets/app.js"></script>
 </body>
 </html>
